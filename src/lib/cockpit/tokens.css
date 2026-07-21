@@ -1,0 +1,102 @@
+/*
+ * Cockpit design tokens — SOURCE OF TRUTH for the design language from
+ * increment 1 onward (30-BUILD-PLAN cross-cutting rules).
+ * Language: terminal-lux base + dark-HUD/glass hero accents, bento layout.
+ * ONE saturated accent (amber) reserved STRICTLY for "needs-you";
+ * motion is reserved for "needs-you" + real state change. (VISION/A2 frozen.)
+ */
+
+:root {
+	--c-bg-0: #0a0b0e; /* true-dark page base */
+	--c-bg-1: #10131a; /* raised panel base */
+	--c-glass: rgba(255, 255, 255, 0.035);
+	--c-glass-border: rgba(255, 255, 255, 0.07);
+	--c-ink-0: #e8ebf2; /* primary text */
+	--c-ink-1: #8b93a7; /* secondary text */
+	--c-ink-2: #575f72; /* faint text / labels */
+	--c-accent: #ffb020; /* amber — STRICTLY needs-you */
+	--c-accent-dim: rgba(255, 176, 32, 0.14);
+	--c-ok: #34d399; /* running/healthy status dot — a status color, not the accent */
+	--c-ok-dim: rgba(52, 211, 153, 0.12);
+	--c-mono: ui-monospace, 'JetBrains Mono', 'Cascadia Code', 'SF Mono', Menlo, monospace;
+}
+
+/* ---- surfaces ---- */
+
+.c-glass {
+	background: var(--c-glass);
+	border: 1px solid var(--c-glass-border);
+	backdrop-filter: blur(14px);
+	-webkit-backdrop-filter: blur(14px);
+	border-radius: 1rem;
+}
+
+/* faint blueprint grid — "engineered control plane" backdrop */
+.c-grid-tex {
+	background-image:
+		linear-gradient(rgba(139, 147, 167, 0.05) 1px, transparent 1px),
+		linear-gradient(90deg, rgba(139, 147, 167, 0.05) 1px, transparent 1px);
+	background-size: 28px 28px;
+}
+
+/* ambient gradient orbs behind hero panels (very low key) */
+.c-orbs {
+	background:
+		radial-gradient(42rem 28rem at 85% -10%, rgba(99, 102, 241, 0.13), transparent 60%),
+		radial-gradient(36rem 24rem at -15% 35%, rgba(34, 211, 238, 0.07), transparent 60%),
+		var(--c-bg-0);
+}
+
+/* ---- status dots (color first, motion second — a11y rule from A2) ---- */
+
+.c-dot {
+	width: 0.55rem;
+	height: 0.55rem;
+	border-radius: 9999px;
+	flex-shrink: 0;
+}
+.c-dot-run {
+	background: var(--c-ok);
+	animation: c-breathe 3.2s ease-in-out infinite;
+	box-shadow: 0 0 8px var(--c-ok-dim);
+}
+.c-dot-need {
+	background: var(--c-accent);
+	animation: c-attention 1.5s ease-in-out infinite;
+	box-shadow: 0 0 10px var(--c-accent-dim);
+}
+.c-dot-idle {
+	background: var(--c-ink-2);
+}
+
+/* needs-you card treatment: accent border + gentle attention pulse */
+.c-need-card {
+	border-color: rgba(255, 176, 32, 0.45) !important;
+	animation: c-need-border 2.4s ease-in-out infinite;
+}
+
+/* ---- motion vocabulary ---- */
+
+@keyframes c-breathe {
+	0%, 100% { opacity: 0.65; transform: scale(1); }
+	50% { opacity: 1; transform: scale(1.25); }
+}
+@keyframes c-attention {
+	0%, 100% { opacity: 1; transform: scale(1); }
+	50% { opacity: 0.55; transform: scale(1.35); }
+}
+@keyframes c-need-border {
+	0%, 100% { box-shadow: 0 0 0 0 rgba(255, 176, 32, 0); }
+	50% { box-shadow: 0 0 18px 0 rgba(255, 176, 32, 0.18); }
+}
+@keyframes c-hero-breathe {
+	0%, 100% { opacity: 0.5; transform: scale(0.985); }
+	50% { opacity: 0.9; transform: scale(1.015); }
+}
+
+/* meaning never lives in motion alone */
+@media (prefers-reduced-motion: reduce) {
+	.c-dot-run, .c-dot-need, .c-need-card {
+		animation: none;
+	}
+}

@@ -1,0 +1,17 @@
+{
+	"name": "Claude OS",
+	"short_name": "Claude OS",
+	"description": "Agentic OS cockpit — the whole estate at a glance",
+	"start_url": "/?visit=1",
+	"scope": "/",
+	"display": "standalone",
+	"orientation": "portrait",
+	"background_color": "#0a0b0e",
+	"theme_color": "#0a0b0e",
+	"icons": [
+		{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+		{ "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+		{ "src": "/icons/icon-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+		{ "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+	]
+}

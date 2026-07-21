@@ -1,0 +1,30 @@
+# SmithOS — systemd *user* service template.
+#
+# Install:
+#   1. Edit WorkingDirectory below to your clone path.
+#   2. cp deploy/smithos.service ~/.config/systemd/user/
+#   3. systemctl --user daemon-reload && systemctl --user enable --now smithos
+#   4. loginctl enable-linger $USER   # keeps it running after logout/reboot
+#
+# Optional environment:
+#   PROJECTS_ROOT    root of your project checkouts (default ~/projects)
+#   DISPATCH_ENABLED=1   arm the dispatch console (spawns headless claude runs).
+#                        Leave unset unless you understand the exposure.
+#   CF_ACCESS_TEAM_DOMAIN / CF_ACCESS_AUD   only if fronting with Cloudflare
+#                        Access; unset = LAN-only trust mode.
+
+[Unit]
+Description=SmithOS - agent estate mission control (SvelteKit, port 4173)
+After=network.target
+
+[Service]
+WorkingDirectory=%h/smithos
+ExecStart=/usr/bin/env node build
+Environment=PORT=4173
+Environment=HOST=0.0.0.0
+Environment=NODE_ENV=production
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

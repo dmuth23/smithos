@@ -1,0 +1,21 @@
+# Secrets & local env — never committed
+.env
+.env.*
+!.env.example
+
+# Dependencies & build output
+node_modules/
+dist/
+build/
+.next/
+.svelte-kit/
+__pycache__/
+*.pyc
+.venv/
+
+# Dispatch run artifacts — logs and meta for headless claude runs
+var/
+
+# Editor / OS noise
+.DS_Store
+*.swp

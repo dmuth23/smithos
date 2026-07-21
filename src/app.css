@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+/* Mission control: dark base palette */
+@theme {
+	--color-surface: #0f1117;
+	--color-surface-raised: #1a1d27;
+	--color-surface-card: #1e2130;
+	--color-border: #2a2d3e;
+	--color-text-primary: #e2e8f0;
+	--color-text-muted: #64748b;
+	--color-accent: #6366f1;
+	--color-accent-glow: #818cf8;
+	--color-green: #22c55e;
+	--color-yellow: #eab308;
+	--color-red: #ef4444;
+}
