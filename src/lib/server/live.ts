@@ -1,17 +1,17 @@
 /**
- * live.ts — detects running `claude` CLI processes and heuristically matches
- * each one to a session transcript under ~/.claude/projects/<slug>/*.jsonl.
+ * live.ts — enumerates running Claude Code sessions.
  *
- * Process discovery shells out to `pgrep`/`ps` rather than parsing /proc
- * directly — simpler, and this box has both tools available.
+ * DISCOVERY is registry-first: the CLI maintains ~/.claude/sessions/<pid>.json
+ * ({pid, sessionId, cwd, name, kind, status}) for every live session, and that
+ * is the primary source — each entry is verified against /proc (pid alive,
+ * cwd matches — pid-reuse guard) and yields an EXACT sessionId + real name.
+ * This matters because `pgrep -x claude` is no longer sufficient: CLI ≥2.1.206
+ * can spawn processes whose comm is the version string ("2.1.206"), invisible
+ * to a name-based pgrep — that was the "renamed session vanished" bug.
  *
- * MATCHING: the CLI maintains a live registry at ~/.claude/sessions/<pid>.json
- * ({pid, sessionId, cwd, name, kind, status}) — when an entry exists for a
- * discovered pid (and its cwd still matches, guarding pid reuse) the mapping
- * is EXACT and carries the session's real name. Only when the registry has no
- * entry do we fall back to the old heuristic: cwd + "started before, modified
- * since" transcript ordering, which is inherently ambiguous when several
- * `claude` processes share a cwd.
+ * pgrep + the old heuristic (cwd + "started before, modified since" transcript
+ * ordering) survive only as a FALLBACK for claude processes that predate the
+ * registry; that path is inherently ambiguous when several share a cwd.
  */
 
 // @ts-ignore — no @types/node in this project (baseline; see CLAUDE.md scope note)
@@ -43,6 +43,8 @@ export interface LiveProcess {
 	uptime: string; // human string like "2d 20h"
 	sessionId: string | null; // registry-exact or best-guess transcript match
 	name: string | null; // session name from the CLI registry, if any
+	nameSource: string | null; // 'derived' = CLI auto-name ("proj-16"), not human
+	kind: 'interactive' | 'bg'; // registry kind; fallback-discovered = interactive
 	confidence: MatchConfidence;
 }
 
@@ -77,6 +79,7 @@ function fmtUptime(totalS: number): string {
 interface RegistryEntry {
 	sessionId: string;
 	name: string | null;
+	nameSource: string | null; // 'derived' = CLI auto-name, not a human choice
 	kind: string; // 'interactive' | 'bg' | ...
 }
 
@@ -88,9 +91,14 @@ async function readRegistryEntry(pid: number, cwd: string): Promise<RegistryEntr
 		const d = JSON.parse(txt);
 		if (d?.pid !== pid || typeof d?.sessionId !== 'string') return null;
 		if (typeof d?.cwd === 'string' && d.cwd !== cwd) return null;
+		// Agent-tool child processes register with an `agent` field — they
+		// already render inside their parent card's agent fold; a top-level
+		// card would be a duplicate.
+		if (typeof d?.agent === 'string') return null;
 		return {
 			sessionId: d.sessionId,
 			name: typeof d.name === 'string' && d.name.trim() ? d.name : null,
+			nameSource: typeof d.nameSource === 'string' ? d.nameSource : null,
 			kind: typeof d.kind === 'string' ? d.kind : 'interactive'
 		};
 	} catch {
@@ -144,50 +152,96 @@ async function readRssKb(pid: number): Promise<number> {
 	}
 }
 
-/** Enumerate live `claude` processes owned by the current user, matched to sessions. */
+/** Live cwd of a pid, or null if the process is gone / unreadable. */
+async function procCwd(pid: number): Promise<string | null> {
+	try {
+		return await readlink(`/proc/${pid}/cwd`);
+	} catch {
+		return null;
+	}
+}
+
+/** Process uptime in seconds via ps; 0 when unreadable. */
+async function procEtimeS(pid: number): Promise<number> {
+	try {
+		const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'etimes=']);
+		return parseInt(stdout.trim(), 10) || 0;
+	} catch {
+		return 0;
+	}
+}
+
+/** Enumerate live Claude Code sessions owned by the current user. */
 export async function getLiveProcesses(): Promise<LiveSummary> {
-	let pidLines: string[];
+	const processes: LiveProcess[] = [];
+	const seen = new Set<number>();
+	let totalRssKb = 0;
+
+	// PASS 1 — the registry IS the session list. One json per live pid; a file
+	// whose pid is dead or whose cwd no longer matches /proc is stale and skipped.
+	let regFiles: string[] = [];
+	try {
+		regFiles = await readdir(join(homedir(), '.claude', 'sessions'));
+	} catch {
+		// no registry dir (old CLI) — fallback pass covers everything
+	}
+	for (const f of regFiles) {
+		if (!f.endsWith('.json')) continue;
+		const pid = parseInt(f, 10);
+		if (!Number.isFinite(pid) || seen.has(pid)) continue;
+		const cwd = await procCwd(pid);
+		if (!cwd) continue; // dead pid → stale registry file
+		const reg = await readRegistryEntry(pid, cwd);
+		if (!reg) continue; // cwd mismatch (pid reuse) or unparseable
+		seen.add(pid);
+		const etimeS = await procEtimeS(pid);
+		const rssKb = await readRssKb(pid);
+		totalRssKb += rssKb;
+		processes.push({
+			pid,
+			cwd,
+			project: decodeProject(cwd),
+			rssKb,
+			etimeS,
+			uptime: fmtUptime(etimeS),
+			sessionId: reg.sessionId,
+			name: reg.name,
+			nameSource: reg.nameSource,
+			kind: reg.kind === 'bg' ? 'bg' : 'interactive',
+			confidence: 'exact'
+		});
+	}
+
+	// PASS 2 — pgrep fallback for claude processes with no registry entry
+	// (pre-registry CLI versions). Heuristic transcript match, old caveats apply.
+	let pidLines: string[] = [];
 	try {
 		const { stdout } = await execFileAsync('pgrep', ['-x', 'claude']);
 		pidLines = stdout.split('\n').map((s: string) => s.trim()).filter(Boolean);
 	} catch {
 		// pgrep exits 1 with no output when there are no matches
-		return { processes: [], totalRssKb: 0 };
 	}
 
-	const processes: LiveProcess[] = [];
-	let totalRssKb = 0;
-
-	// First pass: gather raw process info + cwd, so we can rank same-cwd processes.
 	const raw: { pid: number; cwd: string; etimeS: number; startedAtMs: number }[] = [];
 	for (const line of pidLines) {
 		const pid = parseInt(line, 10);
-		if (!Number.isFinite(pid)) continue;
+		if (!Number.isFinite(pid) || seen.has(pid)) continue;
 
-		let cwd: string;
-		try {
-			cwd = await readlink(`/proc/${pid}/cwd`);
-		} catch {
-			continue; // process gone, or not ours to read
-		}
+		const cwd = await procCwd(pid);
+		if (!cwd) continue; // process gone, or not ours to read
 
 		// `claude daemon run` shares the comm name but is plumbing, not a
 		// session — it produced a bogus home-dir idle card. Skip it.
+		// Same for Agent-tool children (--agent flag): they live inside their
+		// parent card's agent fold, never as top-level cards.
 		try {
 			const argv = (await readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0');
-			if (argv[1] === 'daemon') continue;
+			if (argv[1] === 'daemon' || argv.includes('--agent')) continue;
 		} catch {
 			// cmdline unreadable — keep the process, worst case is the old behavior
 		}
 
-		let etimeS = 0;
-		try {
-			const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'etimes=']);
-			etimeS = parseInt(stdout.trim(), 10) || 0;
-		} catch {
-			continue;
-		}
-
+		const etimeS = await procEtimeS(pid);
 		raw.push({ pid, cwd, etimeS, startedAtMs: Date.now() - etimeS * 1000 });
 	}
 
@@ -200,28 +254,17 @@ export async function getLiveProcesses(): Promise<LiveSummary> {
 	}
 
 	for (const [cwd, group] of byCwd) {
-		const rssByPid: Record<number, number> = {};
-		for (const p of group) rssByPid[p.pid] = await readRssKb(p.pid);
-
 		for (const p of group) {
 			let sessionId: string | null = null;
-			let name: string | null = null;
 			let confidence: MatchConfidence = 'none';
 
-			const reg = await readRegistryEntry(p.pid, cwd);
-			if (reg) {
-				sessionId = reg.sessionId;
-				name = reg.name;
-				confidence = 'exact';
-			} else {
-				const m = await matchSession(cwd, p.startedAtMs);
-				sessionId = m.sessionId;
-				if (sessionId) {
-					confidence = group.length > 1 || m.candidateCount > 1 ? 'ambiguous' : 'likely';
-				}
+			const m = await matchSession(cwd, p.startedAtMs);
+			sessionId = m.sessionId;
+			if (sessionId) {
+				confidence = group.length > 1 || m.candidateCount > 1 ? 'ambiguous' : 'likely';
 			}
 
-			const rssKb = rssByPid[p.pid] ?? 0;
+			const rssKb = await readRssKb(p.pid);
 			totalRssKb += rssKb;
 
 			processes.push({
@@ -232,7 +275,9 @@ export async function getLiveProcesses(): Promise<LiveSummary> {
 				etimeS: p.etimeS,
 				uptime: fmtUptime(p.etimeS),
 				sessionId,
-				name,
+				name: null,
+				nameSource: null,
+				kind: 'interactive',
 				confidence
 			});
 		}
@@ -260,7 +305,15 @@ export async function killLiveProcess(pid: number): Promise<{ ok: boolean; reaso
 		return { ok: false, reason: 'not-claude' };
 	}
 	if (comm !== 'claude') {
-		return { ok: false, reason: 'not-claude' };
+		// CLI ≥2.1.206 can run with comm = version string; trust the pid only if
+		// the CLI's own registry claims it.
+		try {
+			const txt = await readFile(join(homedir(), '.claude', 'sessions', `${pid}.json`), 'utf8');
+			const d = JSON.parse(txt);
+			if (d?.pid !== pid) return { ok: false, reason: 'not-claude' };
+		} catch {
+			return { ok: false, reason: 'not-claude' };
+		}
 	}
 	const uidMatch = statusTxt.match(/^Uid:\s+(\d+)/m);
 	const procUid = uidMatch ? parseInt(uidMatch[1], 10) : -1;

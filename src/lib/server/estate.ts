@@ -30,6 +30,7 @@ import { promisify } from 'util';
 import { getLiveProcesses, type LiveProcess } from './live';
 import { decodeSlugDir } from './paths';
 import { getSessionNames, readSessionNames } from './session-names';
+import { looksDerived, pumpCallsigns, pendingCallsigns } from './callsign';
 import { getProjects, type DomainGroup } from './projects';
 import { getEfforts } from './efforts';
 import { getSkills } from './skills';
@@ -162,6 +163,7 @@ export interface EstateSession {
 	usdPerHr: number | null; // est burn, this session, last hour
 	source: SessionSource;
 	tokPerMin: number | null; // context-growth velocity — runaway-loop detector (#12)
+	pulse: number[] | null; // per-segment tok/min over the velocity window — card heartbeat sparkline
 	conflictWith: string[]; // other live sessions in the same dirty repo (#19)
 	agents: AgentInfo[]; // subagents fanned out under this session (#18)
 	uptime: string;
@@ -169,6 +171,8 @@ export interface EstateSession {
 	mtimeAgoS: number | null;
 	confidence: string;
 	kind: 'interactive' | 'bg'; // bg = headless/app-bridge process (registry kind)
+	nameDerived: boolean; // machine-made name → card offers ✦ callsign
+	callsignPending: boolean; // a callsign run is in flight for this session
 }
 
 // a transcript with no live process behind it — the "Done" tier of the board.
@@ -743,8 +747,44 @@ async function buildStaticSearch(): Promise<SearchItem[]> {
 // ctxTokens only moves when an assistant message lands, so its slope over the
 // last few minutes is a clean "how hard is this session looping" signal.
 // Samples decay: an idle session's window empties and velocity returns null.
+// PERSISTED across restarts (var/velo-samples.json, debounced): a deploy used
+// to wipe the map and flatline every heartbeat sparkline for minutes.
 const veloSamples = new Map<string, { at: number; tok: number }[]>();
 const VELO_WINDOW_MS = 10 * 60_000;
+const VELO_PATH = join(process.cwd(), 'var', 'velo-samples.json');
+let veloLoaded = false;
+let veloSavedAt = 0;
+
+async function veloRestore(): Promise<void> {
+	if (veloLoaded) return;
+	veloLoaded = true;
+	try {
+		const d = JSON.parse(await readFile(VELO_PATH, 'utf8')) as Record<
+			string,
+			{ at: number; tok: number }[]
+		>;
+		const cutoff = Date.now() - VELO_WINDOW_MS;
+		for (const [id, arr] of Object.entries(d)) {
+			const fresh = (arr ?? []).filter((s) => s && s.at > cutoff);
+			if (fresh.length) veloSamples.set(id, fresh);
+		}
+	} catch {
+		// no file yet / corrupt — sampler just starts cold
+	}
+}
+
+async function veloPersist(): Promise<void> {
+	if (Date.now() - veloSavedAt < 30_000) return; // debounce: at most 2/min
+	veloSavedAt = Date.now();
+	try {
+		await mkdir(dirname(VELO_PATH), { recursive: true });
+		const tmp = `${VELO_PATH}.tmp-${process.pid}`;
+		await writeFile(tmp, JSON.stringify(Object.fromEntries(veloSamples)), 'utf8');
+		await rename(tmp, VELO_PATH);
+	} catch {
+		// persistence is best-effort; the live map is still authoritative
+	}
+}
 
 function sampleVelocity(sessionId: string, ctxTokens: number | null): number | null {
 	if (ctxTokens == null) return null;
@@ -763,6 +803,20 @@ function sampleVelocity(sessionId: string, ctxTokens: number | null): number | n
 	const mins = (arr[arr.length - 1].at - arr[0].at) / 60_000;
 	if (mins < 1) return null;
 	return Math.round((arr[arr.length - 1].tok - arr[0].tok) / mins);
+}
+
+// heartbeat sparkline: the velocity window's samples as per-segment tok/min.
+// Call after sampleVelocity so the freshest sample is in. Idle sessions decay
+// to null as the window empties — the card's pulse literally flatlines away.
+function pulseFor(sessionId: string): number[] | null {
+	const arr = veloSamples.get(sessionId);
+	if (!arr || arr.length < 3) return null;
+	const out: number[] = [];
+	for (let i = 1; i < arr.length; i++) {
+		const mins = (arr[i].at - arr[i - 1].at) / 60_000;
+		out.push(mins > 0 ? Math.max(0, Math.round((arr[i].tok - arr[i - 1].tok) / mins)) : 0);
+	}
+	return out.slice(-24);
 }
 
 // ---- recent-but-not-running sessions (the "Done" fold) ----
@@ -1041,6 +1095,12 @@ function sourceFor(p: LiveProcess, tmuxSession: string | null): SessionSource {
 export async function getEstate(markVisit: boolean): Promise<EstateSummary> {
 	const live = await getLiveProcesses();
 
+	// apply any finished callsign runs BEFORE reading names, so a coined
+	// title lands on this very poll instead of the next one
+	await pumpCallsigns().catch(() => {});
+	await veloRestore(); // no-op after first poll
+	const callsignPending = await pendingCallsigns().catch(() => new Set<string>());
+
 	const ids = live.processes.map((p) => p.sessionId).filter(Boolean) as string[];
 	const sidecar = await readSessionNames(); // app-side renames only
 	const names = await getSessionNames(ids); // sidecar ?? history auto-label
@@ -1092,13 +1152,18 @@ export async function getEstate(markVisit: boolean): Promise<EstateSummary> {
 			usdPerHr: sessUsd != null ? Math.round(sessUsd * 100) / 100 : null,
 			source: sourceFor(p, tmuxSess),
 			tokPerMin: p.sessionId ? sampleVelocity(p.sessionId, tail?.ctxTokens ?? null) : null,
+			pulse: p.sessionId ? pulseFor(p.sessionId) : null,
 			conflictWith: [], // filled after the loop — needs every session's repo root
 			agents: p.sessionId ? await agentsFor(p.cwd, p.sessionId) : [],
 			uptime: p.uptime,
 			rssKb: p.rssKb,
 			mtimeAgoS: tail?.mtimeAgoS ?? null,
 			confidence: p.confidence,
-			kind: p.kind
+			kind: p.kind,
+			nameDerived:
+				!(p.sessionId && sidecar[p.sessionId]) &&
+				looksDerived(p.name, p.project, p.nameSource),
+			callsignPending: p.sessionId != null && callsignPending.has(p.sessionId)
 		});
 		sessionRoots.push(await gitRootOf(p.cwd ?? null));
 	}
@@ -1113,9 +1178,12 @@ export async function getEstate(markVisit: boolean): Promise<EstateSummary> {
 			if (j !== i && sessionRoots[j] === root) sessions[i].conflictWith.push(sessions[j].name);
 		}
 	}
-	// urgency, not chronology: needs-you → running → idle
-	const rank: Record<SessionState, number> = { 'needs-you': 0, running: 1, idle: 2 };
-	sessions.sort((a, b) => rank[a.state] - rank[b.state]);
+	// STABLE order (Doug: cards were bouncing every poll): only BLOCKED bubbles
+	// to the top; running↔idle flapping no longer reorders — the dot + label
+	// carry that signal. pid tiebreak = fixed identity order between polls.
+	const rank = (s: EstateSession) => (s.state === 'needs-you' ? 0 : 1);
+	sessions.sort((a, b) => rank(a) - rank(b) || a.pid - b.pid);
+	veloPersist().catch(() => {}); // fire-and-forget, debounced inside
 
 	// counts speak SESSIONS, not processes: two processes sharing one cwd can
 	// ambiguously match the same transcript (live.ts caveat) — dedup by

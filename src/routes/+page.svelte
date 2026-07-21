@@ -1,6 +1,7 @@
 <script lang="ts">
 	import '$lib/cockpit/tokens.css';
 	import { goto } from '$app/navigation';
+	import { fly } from 'svelte/transition';
 	import { greetingFor } from '$lib/cockpit/mockups/mock-data';
 
 	type SearchItem = {
@@ -215,6 +216,85 @@
 	const RUNAWAY_TPM = 25000;
 	const runaway = (s: any) => s.tokPerMin != null && s.tokPerMin > RUNAWAY_TPM;
 
+	// heartbeat color: state-tinted (amber stays needs-you-only per frozen rule);
+	// the polyline itself comes from the shared sparkPts (stat-atom section).
+	const sparkColor = (s: any) =>
+		s.state === 'needs-you' ? 'var(--c-accent)' : s.state === 'running' ? 'var(--c-ok)' : 'var(--c-ink-2)';
+
+	// tap-to-flip dossier: pid set survives the 12s poll (cards are keyed by pid)
+	let flipped = $state(new Set<number>());
+	function toggleFlip(pid: number) {
+		const n = new Set(flipped);
+		if (n.has(pid)) n.delete(pid);
+		else n.add(pid);
+		flipped = n;
+	}
+
+	// dossier back actions: manual rename + two-tap kill
+	let renameDraft = $state<Record<number, string>>({});
+	let renameSaved = $state<number | null>(null);
+	async function saveRename(e: Event, s: any) {
+		e.stopPropagation();
+		const name = renameDraft[s.pid]?.trim();
+		if (!s.sessionId || !name || name === s.name) return;
+		try {
+			await fetch(`/api/sessions/${s.sessionId}/name`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ name })
+			});
+			renameSaved = s.pid;
+			setTimeout(() => (renameSaved = null), 1500);
+			load(false);
+		} catch {
+			// transient — field keeps the draft, retry is another tap
+		}
+	}
+	let killArmed = $state(new Set<number>());
+	async function killSession(e: Event, s: any) {
+		e.stopPropagation();
+		if (!killArmed.has(s.pid)) {
+			// first tap only ARMS — killing a session must never be one mis-tap
+			const n = new Set(killArmed);
+			n.add(s.pid);
+			killArmed = n;
+			setTimeout(() => {
+				const m = new Set(killArmed);
+				m.delete(s.pid);
+				killArmed = m;
+			}, 4000);
+			return;
+		}
+		try {
+			await fetch(`/api/live/${s.pid}/kill`, { method: 'POST' });
+		} catch {
+			// endpoint refused / transient — card state on next poll tells the truth
+		}
+		const m = new Set(killArmed);
+		m.delete(s.pid);
+		killArmed = m;
+		load(false);
+	}
+
+	// ✦ callsign: one tap → dispatch run reads the transcript, coins the title.
+	// Local busy set bridges the gap until the next poll reports the pending run.
+	let callsignBusy = $state(new Set<string>());
+	async function callsign(e: Event, s: any) {
+		e.stopPropagation();
+		if (!s.sessionId) return;
+		const n = new Set(callsignBusy);
+		n.add(s.sessionId);
+		callsignBusy = n;
+		try {
+			await fetch(`/api/sessions/${s.sessionId}/callsign`, { method: 'POST' });
+		} catch {
+			// dispatch off / transient — button simply stays; next tap retries
+			const m = new Set(callsignBusy);
+			m.delete(s.sessionId);
+			callsignBusy = m;
+		}
+	}
+
 	// grouped board (#6): collapsible section per launch source; DOM keyed by
 	// source so a user's collapse survives the 12s poll re-render
 	const SOURCE_META: Record<string, { label: string; hint: string }> = {
@@ -224,16 +304,16 @@
 	};
 	const groups = $derived.by(() => {
 		if (!estate) return [];
-		// blocked first, runaway second (look soon), working, idle
-		const rank = (s: any) =>
-			s.state === 'needs-you' ? 0 : runaway(s) ? 1 : s.state === 'running' ? 2 : 3;
+		// STABLE order: blocked first, runaway second — everything else holds
+		// a fixed pid order so cards stop shuffling on every poll (Doug)
+		const rank = (s: any) => (s.state === 'needs-you' ? 0 : runaway(s) ? 1 : 2);
 		return ['tmux', 'desk', 'cockpit']
 			.map((src) => ({
 				src,
 				...SOURCE_META[src],
 				sessions: (estate.sessions as any[])
 					.filter((s) => s.source === src)
-					.sort((a, b) => rank(a) - rank(b))
+					.sort((a, b) => rank(a) - rank(b) || a.pid - b.pid)
 			}))
 			.filter((g) => g.sessions.length > 0);
 	});
@@ -508,10 +588,42 @@
 				</summary>
 				<div class="mt-1 space-y-2.5">
 			{#each g.sessions as s (s.pid)}
-				<div id="sess-{s.pid}" class="c-glass px-4 py-3.5 {s.state === 'needs-you' ? 'c-need-card' : ''}">
-					<div class="flex items-center gap-2.5">
-						<span class="c-dot {s.state === 'needs-you' ? 'c-dot-need' : s.state === 'running' ? 'c-dot-run' : 'c-dot-idle'}"></span>
+				{@const agWorking = (s.agents ?? []).filter((a: any) => a.working).length}
+				<div id="sess-{s.pid}" class="c-glass c-card3d px-4 py-3.5 {s.state === 'needs-you' ? 'c-need-card' : ''}">
+				<div class="c-card-inner {flipped.has(s.pid) ? 'c-flipped-inner' : ''}">
+				<div class="c-face">
+					<div
+						class="flex cursor-pointer items-center gap-2.5"
+						role="button"
+						tabindex="0"
+						title="tap to flip — session dossier"
+						onclick={() => toggleFlip(s.pid)}
+						onkeydown={(e) => e.key === 'Enter' && toggleFlip(s.pid)}
+					>
+						<span class="relative inline-flex shrink-0 items-center justify-center">
+							<span class="c-dot {s.state === 'needs-you' ? 'c-dot-need' : s.state === 'running' ? 'c-dot-run' : 'c-dot-idle'}"></span>
+							{#if agWorking > 0}
+								<!-- agent constellation: one moon per working subagent (max 3) -->
+								{#each Array(Math.min(agWorking, 3)) as _, oi}
+									<span class="c-orbit" style="animation-delay: {(-(oi * 2.8) / Math.min(agWorking, 3)).toFixed(2)}s;"><i></i></span>
+								{/each}
+							{/if}
+						</span>
 						<span class="truncate text-sm font-semibold" style="font-family: var(--c-mono);">{s.name}</span>
+						{#if s.nameDerived && s.sessionId}
+							{@const busy = s.callsignPending || callsignBusy.has(s.sessionId)}
+							<!-- machine-made name → offer a callsign (dispatch names it) -->
+							<button
+								onclick={(e) => !busy && callsign(e, s)}
+								class="shrink-0 rounded px-1.5 py-0.5 text-[0.6rem]"
+								style="font-family: var(--c-mono); color: #a78bfa; background: rgba(167,139,250,0.12);
+								       border: 1px solid rgba(167,139,250,0.3);
+								       {busy ? 'animation: c-attention 1.5s ease-in-out infinite;' : ''}"
+								title="dispatch a run to read this session and coin its name"
+							>
+								✦ {busy ? 'assigning…' : 'assign callsign'}
+							</button>
+						{/if}
 						{#if s.kind === 'bg'}
 							<!-- headless/app-bridge process (registry kind) -->
 							<span class="shrink-0 rounded px-1 text-[0.55rem] tracking-wider" style="font-family: var(--c-mono); color: var(--c-ink-2); background: rgba(255,255,255,0.06);">BG</span>
@@ -519,7 +631,30 @@
 						<span class="shrink-0 text-[0.55rem] tracking-wider" style="font-family: var(--c-mono); color: {s.state === 'needs-you' ? 'var(--c-accent)' : 'var(--c-ink-2)'};">
 							{STATE_LABEL[s.state] ?? s.state}
 						</span>
-						<span class="ml-auto shrink-0 text-xs" style="font-family: var(--c-mono); color: var(--c-ink-2);">{s.uptime}</span>
+						{#if s.pulse && s.pulse.length > 1}
+							<!-- heartbeat: token-velocity EKG, glows while working -->
+							<svg
+								class="ml-auto shrink-0"
+								width="56"
+								height="14"
+								viewBox="0 0 56 14"
+								aria-hidden="true"
+								style="color: {sparkColor(s)}; opacity: {s.state === 'idle' ? 0.5 : 0.9};
+								       {s.state === 'running' ? 'filter: drop-shadow(0 0 3px currentColor);' : ''}"
+							>
+								<polyline
+									points={sparkPts(s.pulse)}
+									fill="none"
+									stroke="currentColor"
+									stroke-width="1.5"
+									stroke-linejoin="round"
+									stroke-linecap="round"
+								/>
+							</svg>
+							<span class="shrink-0 text-xs" style="font-family: var(--c-mono); color: var(--c-ink-2);">{s.uptime}</span>
+						{:else}
+							<span class="ml-auto shrink-0 text-xs" style="font-family: var(--c-mono); color: var(--c-ink-2);">{s.uptime}</span>
+						{/if}
 					</div>
 					<div class="mt-1 flex items-center gap-2 pl-[1.15rem] text-xs" style="color: var(--c-ink-1);">
 						<span class="truncate">{s.project} — {s.why}</span>
@@ -587,10 +722,14 @@
 						</div>
 					{/if}
 					{#if s.lastText}
-						<div class="mt-1 ml-[1.15rem] flex gap-1.5 text-xs">
-							<span class="shrink-0" style="font-family: var(--c-mono); color: var(--c-ink-2);">response</span>
-							<span style="color: var(--c-ink-2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;">“{s.lastText}”</span>
-						</div>
+						<!-- last-words ticker: new text slides in as the session speaks;
+						     blinking cursor while it's still working -->
+						{#key s.lastText}
+							<div class="mt-1 ml-[1.15rem] flex gap-1.5 text-xs" in:fly={{ y: 7, duration: 450 }}>
+								<span class="shrink-0" style="font-family: var(--c-mono); color: var(--c-ink-2);">response</span>
+								<span style="color: var(--c-ink-2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;">“{s.lastText}”{#if s.state === 'running'}<span class="c-cursor">▍</span>{/if}</span>
+							</div>
+						{/key}
 					{/if}
 					{#if s.agents?.length > 0}
 						{@const agWorking = s.agents.filter((a: any) => a.working).length}
@@ -653,6 +792,90 @@
 							manage
 						</a>
 					</div>
+				</div>
+				<!-- dossier back: full last exchange + process vitals; tap anywhere to flip back -->
+				<div
+					class="c-face c-face-back"
+					role="button"
+					tabindex="0"
+					onclick={() => toggleFlip(s.pid)}
+					onkeydown={(e) => e.key === 'Enter' && toggleFlip(s.pid)}
+				>
+					<div class="flex cursor-pointer items-center gap-2.5">
+						<span class="text-[0.55rem] tracking-[0.25em]" style="font-family: var(--c-mono); color: var(--c-ink-2);">DOSSIER</span>
+						<span class="truncate text-sm font-semibold" style="font-family: var(--c-mono);">{s.name}</span>
+						<span class="ml-auto shrink-0 text-[0.6rem]" style="color: var(--c-ink-2);">flip back ↩</span>
+					</div>
+					{#if s.lastUserText}
+						<div class="mt-2 text-xs">
+							<span style="font-family: var(--c-mono); color: #6366f1;">prompt</span>
+							<div style="color: var(--c-ink-1); display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden;">{s.lastUserText}</div>
+						</div>
+					{/if}
+					{#if s.lastText}
+						<div class="mt-2 text-xs">
+							<span style="font-family: var(--c-mono); color: var(--c-ink-2);">response</span>
+							<div style="color: var(--c-ink-1); display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden;">“{s.lastText}”</div>
+						</div>
+					{/if}
+					<div class="mt-2.5 grid grid-cols-2 gap-x-3 gap-y-1 text-[0.65rem]" style="font-family: var(--c-mono); color: var(--c-ink-1);">
+						<span>pid {s.pid}</span>
+						<span>mem {Math.round((s.rssKb ?? 0) / 1024)} MB</span>
+						<span>ctx {s.ctxPct != null ? `${s.ctxPct}%` : s.ctxTokens != null ? `${Math.round(s.ctxTokens / 1000)}k` : '—'}</span>
+						<span>match {s.confidence}</span>
+						{#if s.sessionId}
+							<span class="col-span-2 truncate" style="color: var(--c-ink-2);" title={s.sessionId}>{s.sessionId}</span>
+						{/if}
+					</div>
+					{#if s.sessionId}
+						<!-- manual rename: writes the sidecar store, same chain-top as callsign -->
+						<div class="mt-2.5 flex items-center gap-1.5">
+							<input
+								type="text"
+								placeholder={s.name}
+								value={renameDraft[s.pid] ?? ''}
+								oninput={(e) => (renameDraft[s.pid] = (e.target as HTMLInputElement).value)}
+								onclick={(e) => e.stopPropagation()}
+								onkeydown={(e) => { e.stopPropagation(); if (e.key === 'Enter') saveRename(e, s); }}
+								class="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs"
+								style="font-family: var(--c-mono); background: rgba(255,255,255,0.05);
+								       border: 1px solid var(--c-glass-border); color: var(--c-ink-0); outline: none;"
+							/>
+							<button
+								onclick={(e) => saveRename(e, s)}
+								class="shrink-0 rounded-lg px-3 py-1.5 text-xs"
+								style="font-family: var(--c-mono); border: 1px solid var(--c-glass-border);
+								       color: {renameSaved === s.pid ? 'var(--c-ok)' : 'var(--c-ink-0)'}; background: rgba(255,255,255,0.04);"
+							>
+								{renameSaved === s.pid ? '✓' : 'rename'}
+							</button>
+						</div>
+					{/if}
+					<div class="mt-2 flex items-center gap-2">
+						{#if s.sessionId}
+							<button
+								onclick={(e) => { e.stopPropagation(); copyResume(s); }}
+								class="rounded-lg px-3 py-1.5 text-xs"
+								style="font-family: var(--c-mono); border: 1px solid var(--c-glass-border); color: var(--c-ink-0); background: rgba(255,255,255,0.04);"
+							>
+								{copiedId === s.sessionId ? '✓ copied' : '⧉ copy resume cmd'}
+							</button>
+						{/if}
+						<!-- two-tap kill: first tap arms for 4s, second SIGTERMs the process -->
+						<button
+							onclick={(e) => killSession(e, s)}
+							class="ml-auto rounded-lg px-3 py-1.5 text-xs font-semibold"
+							style="font-family: var(--c-mono);
+							       border: 1px solid {killArmed.has(s.pid) ? 'rgba(248,113,113,0.6)' : 'var(--c-glass-border)'};
+							       color: {killArmed.has(s.pid) ? '#0b0d12' : '#f87171'};
+							       background: {killArmed.has(s.pid) ? '#f87171' : 'rgba(248,113,113,0.10)'};
+							       {killArmed.has(s.pid) ? 'animation: c-attention 1s ease-in-out infinite;' : ''}"
+						>
+							{killArmed.has(s.pid) ? '⚠ tap again to kill' : '☠ kill'}
+						</button>
+					</div>
+				</div>
+				</div>
 				</div>
 			{/each}
 				</div>
@@ -801,6 +1024,62 @@
 		to {
 			transform: rotate(360deg);
 		}
+	}
+	/* tap-to-flip dossier: faces stacked in one grid cell, inner rotates */
+	.c-card3d {
+		perspective: 1200px;
+	}
+	.c-card-inner {
+		display: grid;
+		position: relative;
+		transform-style: preserve-3d;
+		transition: transform 0.55s cubic-bezier(0.35, 0.1, 0.25, 1);
+	}
+	.c-card-inner > :global(.c-face) {
+		grid-area: 1 / 1;
+		min-width: 0;
+		backface-visibility: hidden;
+		-webkit-backface-visibility: hidden;
+	}
+	/* back face is ABSOLUTE so it never drives card height — the front alone
+	   sizes the card (cards had silently grown to max(front, back)); a taller
+	   dossier scrolls inside the front's footprint instead */
+	.c-card-inner > :global(.c-face-back) {
+		position: absolute;
+		inset: 0;
+		overflow-y: auto;
+		transform: rotateY(180deg);
+	}
+	.c-card-inner.c-flipped-inner {
+		transform: rotateY(180deg);
+	}
+	/* agent constellation: moons orbiting the state dot */
+	.c-orbit {
+		position: absolute;
+		inset: -5px;
+		animation: c-spin 2.8s linear infinite;
+		pointer-events: none;
+	}
+	.c-orbit > i {
+		position: absolute;
+		top: -1px;
+		left: 50%;
+		margin-left: -1.5px;
+		width: 3px;
+		height: 3px;
+		border-radius: 50%;
+		background: #6366f1;
+		box-shadow: 0 0 4px #6366f1;
+	}
+	/* last-words ticker cursor */
+	@keyframes c-blink {
+		0%, 49% { opacity: 1; }
+		50%, 100% { opacity: 0; }
+	}
+	:global(.c-cursor) {
+		animation: c-blink 1s step-end infinite;
+		color: var(--c-ok);
+		margin-left: 2px;
 	}
 	/* group folds: hide the UA marker, rotate our caret when open */
 	summary::-webkit-details-marker {
