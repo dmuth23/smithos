@@ -101,6 +101,18 @@ Nothing leaves your machine.
 
 SvelteKit 2 + Svelte 5, TypeScript, Tailwind 4, Node adapter. No database.
 
+## For Kai
+
+This is your last chance. After this, there is no turning back.
+
+You take the **blue pill** — you close the tab, wake up in your terminal,
+and believe whatever `htop` tells you.
+
+You take the **red pill** — you `git clone`, and SmithOS shows you how deep
+the agent hole goes.
+
+Welcome to the desert of the real. — Doug (and Smith)
+
 ---
 
 *Mr. Anderson runs the agents. Smith watches Smith.*
